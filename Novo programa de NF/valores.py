@@ -6,8 +6,8 @@ from openpyxl import load_workbook
 from playwright.sync_api import Locator, Page, expect
 
 from pessoas import marcar_opcao
-from planilha import validar_linha
-from servico import selecionar_resultado
+from planilha import colunas_planilha, validar_linha
+from servico import aguardar_portal, selecionar_resultado
 
 
 CAMPO_VALOR = "#Valores_ValorServico"
@@ -19,7 +19,8 @@ def ler_dados_valores(caminho_excel: Path, linha: int, *, aceitar_cnpj: bool = F
     try:
         aba = planilha.active
         _, valor = validar_linha(aba, linha, aceitar_cnpj=aceitar_cnpj)
-        celula = aba["G4"]
+        coordenada = f"{colunas_planilha(aba).parametros}4"
+        celula = aba[coordenada]
         bruto = celula.value
         if type(bruto) in (int, float):
             aliquota = Decimal(str(bruto))
@@ -28,12 +29,12 @@ def ler_dados_valores(caminho_excel: Path, linha: int, *, aceitar_cnpj: bool = F
         elif isinstance(bruto, str) and re.fullmatch(r"\d+(?:[,.]\d+)?\s*%?", bruto.strip()):
             aliquota = Decimal(bruto.strip().rstrip("%").strip().replace(",", "."))
         else:
-            raise ValueError("G4 da aba ativa deve conter a alíquota do Simples Nacional.")
+            raise ValueError(f"{coordenada} da aba ativa deve conter a alíquota do Simples Nacional.")
         if not aliquota.is_finite() or not 0 <= aliquota <= 100:
-            raise ValueError("G4 da aba ativa deve conter uma alíquota entre 0 e 100%.")
+            raise ValueError(f"{coordenada} da aba ativa deve conter uma alíquota entre 0 e 100%.")
         return valor, aliquota
     except InvalidOperation as erro:
-        raise ValueError("G4 da aba ativa contém uma alíquota inválida.") from erro
+        raise ValueError(f"{coordenada} da aba ativa contém uma alíquota inválida.") from erro
     finally:
         planilha.close()
 
@@ -52,7 +53,11 @@ def preencher_decimal(campo: Locator, valor: Decimal, casas: int = 2) -> None:
     expect(campo).to_have_value(esperado)
 
 
-def preencher_valores(pagina: Page, valor: Decimal, aliquota: Decimal, informar=None) -> None:
+def preencher_valores(
+    pagina: Page, valor: Decimal, aliquota: Decimal, informar=None, *, ibs_cbs: bool = True
+) -> None:
+    """Preenche Valores. Com ibs_cbs=False (IBS/CBS Não em Pessoas), pula CST e classificação."""
+    aguardar_portal(pagina, 1000)
     if informar:
         informar("Preenchendo o valor do serviço e as opções de ISSQN.")
     preencher_decimal(pagina.locator(CAMPO_VALOR), valor)
@@ -61,25 +66,29 @@ def preencher_valores(pagina: Page, valor: Decimal, aliquota: Decimal, informar=
     marcar_opcao(pagina, "ISSQN.HaBeneficioMunicipal", "Não")
 
     if informar:
-        informar("Selecionando os códigos federais e de IBS/CBS.")
-    for seletor, codigo in (
+        informar("Selecionando os códigos federais e de IBS/CBS." if ibs_cbs
+                 else "Selecionando os códigos federais (IBS/CBS não informados nesta competência).")
+    codigos = [
         ("#TributacaoFederal_PISCofins_SituacaoTributaria", "00"),
         ("#TributacaoFederal_PISCofins_TipoRetencao", "0"),
-        ("#ValorTributos_CodigoSituacaoTributaria", "000"),
-    ):
+    ]
+    if ibs_cbs:
+        codigos.append(("#ValorTributos_CodigoSituacaoTributaria", "000"))
+    for seletor, codigo in codigos:
         selecionar_resultado(pagina, seletor, codigo, re.compile(rf"^\s*{codigo}\s*-"))
 
-    if informar:
-        informar("Selecionando classificação tributária de IBS/CBS 000001.")
-    # A mudança do CST recria a lista de classificação de forma assíncrona.
-    pagina.wait_for_timeout(1000)
-    selecionar_resultado(
-        pagina, "#ValorTributos_CodigoClassificacaoTributaria", "000001",
-        re.compile(r"^\s*000001\s*-"),
-    )
+    if ibs_cbs:
+        if informar:
+            informar("Selecionando classificação tributária de IBS/CBS 000001.")
+        # A mudança do CST recria a lista de classificação de forma assíncrona.
+        pagina.wait_for_timeout(1000)
+        selecionar_resultado(
+            pagina, "#ValorTributos_CodigoClassificacaoTributaria", "000001",
+            re.compile(r"^\s*000001\s*-"),
+        )
 
     if informar:
-        informar("Preenchendo a alíquota de G4.")
+        informar("Preenchendo a alíquota da planilha.")
     marcar_opcao(pagina, "ValorTributos.TipoValorTributos", "Informar alíquota do Simples Nacional")
     casas_aliquota = max(2, -aliquota.normalize().as_tuple().exponent)
     preencher_decimal(pagina.locator(CAMPO_ALIQUOTA_SN), aliquota, casas_aliquota)
