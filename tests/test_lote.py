@@ -20,8 +20,10 @@ PESSOAS = '<input id="DataCompetencia">'
 SERVICO = '<textarea id="ServicoPrestado_Descricao"></textarea>'
 VALORES = '<input id="Valores_ValorServico">'
 RESULTADO = (
-    f'<label for="chave">Chave de acesso da NFS-e</label><input id="chave" value="{CHAVE}">'
-    '<button onclick="document.body.innerHTML=\'<input id=DataCompetencia>\'">Nova NFS-e</button>'
+    f'<dl class="dl-horizontal"><dt>Chave de Acesso:</dt><dd>{CHAVE}</dd></dl>'
+    '<span hidden>Nova NFS-e</span>'
+    '<a id="btnNovaNFSe" href="#" onclick="document.body.innerHTML=\'<input id=DataCompetencia>\'; return false;">'
+    '<i class="fa fa-file-text"></i><span>Nova NFS-e</span></a>'
 )
 
 
@@ -73,8 +75,105 @@ class TesteLote(unittest.TestCase):
             }""", RESULTADO
         )
 
-    def parar(self):
+    def parar(self, prazo=None):
         raise lote.PararLote("Parada solicitada no teste.")
+
+    def sem_resposta(self, prazo=None):
+        # Operador ausente: pausas com prazo expiram; pausas sem prazo encerram o teste.
+        if prazo is None:
+            raise lote.PararLote("Pausa sem prazo no teste.")
+        return False
+
+    def emitir_com(self, operacao, preencher_pessoas, **extras):
+        with (
+            patch.object(lote.pessoas, "preencher_pessoas", side_effect=preencher_pessoas),
+            patch.object(lote.pessoas, "avancar_pessoas", side_effect=lambda p: p.set_content(SERVICO)),
+            patch.object(lote.servico, "preencher_servico"),
+            patch.object(lote.servico, "avancar_servico", side_effect=lambda p: p.set_content(VALORES)),
+            patch.object(lote.valores, "preencher_valores"),
+            patch.object(lote.valores, "avancar_valores", side_effect=self.criar_tela_emissao),
+            patch.object(operacao, "recomecar", side_effect=lambda: self.pagina.set_content(PESSOAS)),
+        ):
+            for alvo, nome, valor in extras.get("patches", ()):
+                patch.object(alvo, nome, valor).start()
+            try:
+                operacao.executar()
+            finally:
+                patch.stopall()
+
+    def celulas(self, *coordenadas):
+        workbook = load_workbook(self.excel)
+        try:
+            return [workbook.active[c].value for c in coordenadas]
+        finally:
+            workbook.close()
+
+    def test_teste_cep_encontra_pessoas_em_outra_aba_do_mesmo_chrome(self):
+        contexto = self.chrome.new_context()
+        self.addCleanup(contexto.close)
+        contexto.route("**/*", lambda rota: rota.fulfill(
+            content_type="text/html", body=PESSOAS if rota.request.url.endswith("/Pessoas") else "<h1>Login</h1>"
+        ))
+        login = contexto.new_page()
+        login.goto(lote.PORTAL + "Login")
+        outro_site = contexto.new_page()
+        outro_site.goto("https://exemplo.invalid/Pessoas")
+        self.assertIsNone(lote.aba_pessoas(contexto, login))
+
+        nova_aba = contexto.new_page()
+        nova_aba.goto(lote.PORTAL + "DPS/Pessoas")
+        self.assertIs(lote.aba_pessoas(contexto, login), nova_aba)
+        login.close()
+        self.assertIs(lote.aba_pessoas(contexto, login), nova_aba)
+
+    def test_cep_da_planilha_abre_endereco_do_tomador_e_para_em_pessoas(self):
+        workbook = load_workbook(self.excel)
+        aba = workbook.active
+        aba.insert_cols(4)
+        aba["D1"] = "CEP"
+        aba["D2"] = 1234567
+        workbook.save(self.excel)
+        workbook.close()
+        self.pagina.set_content("""
+            <input id="DataCompetencia" value="10/11/2026" oninput="window.dataAlterada = true">
+            <input id="Tomador_Inscricao">
+            <button id="btn_Tomador_Inscricao_pesquisar"
+                onclick="document.querySelector('#Tomador_Nome').value = 'Tomador teste'">
+                Pesquisar
+            </button>
+            <input id="Tomador_Nome">
+            <input id="Prestador_EnderecoNacional_CEP" value="33230190">
+            <div id="pnlTomadorInformarEnderecoCheck"><label>
+                <input id="informarEndereco" type="checkbox" hidden
+                    onchange="document.querySelector('#endereco').hidden = !this.checked">
+                <span>✔</span><span>Informar endereço</span>
+            </label></div>
+            <div id="endereco" hidden>
+                <input id="Tomador_EnderecoNacional_CEP"
+                    onblur="document.querySelector('#Tomador_EnderecoNacional_Logradouro').value = 'Rua Teste'">
+                <input id="Tomador_EnderecoNacional_Logradouro">
+                <input id="Tomador_EnderecoNacional_Numero">
+            </div>
+            <button id="btnAvancar" onclick="window.avancou = true">Avançar</button>
+        """)
+        operacao = self.criar_lote(self.parar)
+        operacao.registro.salvar_pendente({"linha": 2})
+        with (
+            patch.object(lote.pessoas, "marcar_opcao"),
+            patch.object(lote.pessoas, "selecionar_regime_simples"),
+            patch.object(lote.pessoas, "preencher_cep_emitente"),
+        ):
+            operacao.executar(ate_cep=True)
+
+        self.assertTrue(self.pagina.locator("#informarEndereco").is_checked())
+        self.assertIsNone(self.pagina.evaluate("window.dataAlterada"))
+        self.assertEqual(self.pagina.locator("#Tomador_EnderecoNacional_CEP").input_value(), "01234567")
+        self.assertEqual(self.pagina.locator("#Tomador_EnderecoNacional_Numero").input_value(), "S/N")
+        self.assertEqual(self.pagina.locator("#Prestador_EnderecoNacional_CEP").input_value(), "33230190")
+        self.assertIsNone(self.pagina.evaluate("window.avancou"))
+        self.assertEqual(self.eventos[-1]["etapa"], "CEP conferido")
+        self.assertEqual(operacao.registro.ler_pendente(), {"linha": 2})
+        self.assertFalse(operacao.registro.trava.exists())
 
     def test_lote_grava_e_f_e_passa_para_outra_nota_na_mesma_aba(self):
         def preencher_pessoas(pagina, data, documento, **kwargs):
@@ -88,10 +187,12 @@ class TesteLote(unittest.TestCase):
             patch.object(lote.pessoas, "avancar_pessoas", side_effect=lambda p: p.set_content(SERVICO)),
             patch.object(lote.servico, "preencher_servico"),
             patch.object(lote.servico, "avancar_servico", side_effect=lambda p: p.set_content(VALORES)),
-            patch.object(lote.valores, "preencher_valores"),
+            patch.object(lote.valores, "preencher_valores") as preencher_valores,
             patch.object(lote.valores, "avancar_valores", side_effect=self.criar_tela_emissao),
         ):
             operacao.executar()
+        # G7 em 2026: IBS/CBS ainda não são obrigatórios no Simples Nacional.
+        self.assertEqual([c.kwargs["ibs_cbs"] for c in preencher_valores.call_args_list], [False, False])
 
         workbook = load_workbook(self.excel)
         try:
@@ -101,12 +202,133 @@ class TesteLote(unittest.TestCase):
                 self.assertTrue(aba[celula].quotePrefix)
                 self.assertEqual(aba[celula].data_type, "s")
             self.assertEqual(aba["E3"].value, "Nota existente")
-            self.assertEqual(aba["F4"].value, "Erro")
+            self.assertTrue(aba["F4"].value.startswith("Erro "))
+            self.assertIn("rejeitou o documento do tomador", aba["F4"].value)
         finally:
             workbook.close()
-        self.assertEqual(operacao.contagem, {"emitidas": 2, "ignoradas": 1, "erros": 1})
+        self.assertEqual(operacao.contagem, {"emitidas": 2, "ignoradas": 1, "erros": 1, "puladas": 0})
         self.assertEqual(len(self.pagina.context.pages), 1)
         self.assertEqual(self.pagina.evaluate("window.envios"), 2)
+
+    def test_cep_travado_pula_a_linha_recomeca_e_emite_as_seguintes(self):
+        def preencher_pessoas(pagina, data, documento, **kwargs):
+            if documento.endswith("2"):
+                raise lote.pessoas.CepNaoEncontrado("A busca do CEP 33230-080 do tomador ficou travada no portal.")
+
+        operacao = self.criar_lote(self.parar)
+        recomecos = []
+        with (
+            patch.object(lote.pessoas, "preencher_pessoas", side_effect=preencher_pessoas),
+            patch.object(lote.pessoas, "avancar_pessoas", side_effect=lambda p: p.set_content(SERVICO)),
+            patch.object(lote.servico, "preencher_servico"),
+            patch.object(lote.servico, "avancar_servico", side_effect=lambda p: p.set_content(VALORES)),
+            patch.object(lote.valores, "preencher_valores"),
+            patch.object(lote.valores, "avancar_valores", side_effect=self.criar_tela_emissao),
+            patch.object(operacao, "recomecar", side_effect=lambda: (recomecos.append(1),
+                                                                      self.pagina.set_content(PESSOAS))),
+        ):
+            operacao.executar()
+
+        workbook = load_workbook(self.excel)
+        try:
+            aba = workbook.active
+            self.assertIsNone(aba["E2"].value)
+            self.assertRegex(aba["F2"].value, r"^Pulada \d\d/\d\d \d\d:\d\d \(CEP travado\): A busca do CEP")
+            for celula in ("E4", "E5"):
+                self.assertEqual(aba[celula].value, CHAVE)
+        finally:
+            workbook.close()
+        self.assertEqual(operacao.linhas_puladas, [2])
+        self.assertEqual(operacao.contagem["puladas"], 1)
+        self.assertEqual(operacao.contagem["emitidas"], 2)
+        self.assertEqual(len(recomecos), 1)
+        self.assertIn("Pulada", [e["etapa"] for e in self.eventos])
+
+    def test_botao_pular_so_vale_antes_de_emitir(self):
+        pular = Event()
+        operacao = lote.Lote(self.pagina, self.excel, self.eventos.append, lambda prazo=None: pular.set(),
+                             Event(), self.logger, pular=pular)
+        operacao.pode_pular = True
+        with self.assertRaises(lote.PularLinha):
+            operacao.pausa("CEP demorando.")
+        self.assertTrue(self.eventos[-1]["pode_pular"])
+        self.assertFalse(pular.is_set())
+
+        operacao.pode_pular = False  # depois do clique em Emitir
+        operacao.pausa("Feche a planilha no Excel.")
+        self.assertFalse(self.eventos[-1]["pode_pular"])
+        self.assertFalse(pular.is_set())
+
+    def test_pausa_sem_resposta_anota_o_erro_pula_e_a_linha_volta_no_proximo_lote(self):
+        def preencher_pessoas(pagina, data, documento, **kwargs):
+            if documento.endswith("2"):
+                raise RuntimeError("O portal não confirmou o regime federal e municipal do Simples Nacional.")
+
+        operacao = self.criar_lote(self.sem_resposta)
+        self.emitir_com(operacao, preencher_pessoas)
+        e2, f2, e4, e5 = self.celulas("E2", "F2", "E4", "E5")
+        self.assertEqual((e2, e4, e5), (None, CHAVE, CHAVE))
+        self.assertRegex(f2, r"^Pulada .* \(sem resposta em 60 s\): Pessoas: O portal não confirmou o regime")
+        self.assertEqual(operacao.contagem, {"emitidas": 2, "ignoradas": 1, "erros": 0, "puladas": 1})
+        pausa = next(e for e in self.eventos if e["etapa"] == "Pausa")
+        self.assertEqual((pausa["sozinho"], pausa["prazo"]), ("pular", lote.ESPERA_PAUSA_S))
+
+        # Próximo lote: a anotação não bloqueia; ao emitir, a chave entra e a anotação some.
+        self.pagina.set_content(PESSOAS)
+        self.emitir_com(self.criar_lote(self.parar), lambda *a, **k: None)
+        self.assertEqual(self.celulas("E2", "F2"), [CHAVE, None])
+
+    def test_competencia_sem_ibs_cbs_emite_sem_endereco_mesmo_com_cep_ruim(self):
+        workbook = load_workbook(self.excel)
+        aba = workbook.active
+        aba.insert_cols(4)
+        aba["D1"], aba["D2"], aba["D4"] = "CEP", "33.230-080", "33.400-000"
+        workbook.save(self.excel)
+        workbook.close()
+        operacao = self.criar_lote(self.parar)
+        with patch.object(lote.pessoas, "preencher_cep_tomador") as cep_tomador:
+            self.emitir_com(operacao, lambda *a, **k: None)
+        cep_tomador.assert_not_called()
+        self.assertEqual(self.celulas("F2", "F4", "F5"), [CHAVE, CHAVE, CHAVE])
+        self.assertEqual(operacao.contagem["emitidas"], 3)
+
+        # A partir de 2027 (IBS/CBS Sim) o endereço volta a ser preenchido pelo CEP da coluna D.
+        self.assertTrue(lote.pessoas.informa_endereco("01/01/2027"))
+        self.assertFalse(lote.pessoas.informa_endereco("31/12/2026"))
+
+    def test_muitas_notas_puladas_seguidas_param_para_o_operador(self):
+        def preencher_pessoas(pagina, data, documento, **kwargs):
+            raise RuntimeError("Falha geral do portal.")
+
+        operacao = self.criar_lote(self.sem_resposta)
+        with self.assertRaises(lote.PararLote):
+            self.emitir_com(operacao, preencher_pessoas, patches=[(lote, "LIMITE_PULOS_SEGUIDOS", 1)])
+        self.assertEqual(operacao.linhas_puladas, [2])
+        self.assertIsNone(self.eventos[-1]["sozinho"])
+        self.assertIn("puladas seguidas", self.eventos[-1]["mensagem"])
+        self.assertIsNone(self.celulas("F4")[0])
+
+    def test_emissao_incerta_sem_resposta_marca_erro_e_segue(self):
+        capturas = iter([ValueError("Resposta incerta."), CHAVE, CHAVE])
+
+        def capturar(pagina):
+            resultado = next(capturas)
+            if isinstance(resultado, Exception):
+                raise resultado
+            return resultado
+
+        operacao = self.criar_lote(self.sem_resposta)
+        self.emitir_com(operacao, lambda *a, **k: None, patches=[(lote, "capturar_chave", capturar)])
+        e2, f2, e4, e5 = self.celulas("E2", "F2", "E4", "E5")
+        self.assertIsNone(e2)
+        self.assertRegex(f2, r"^Erro .*sem confirmação")
+        self.assertEqual((e4, e5), (CHAVE, CHAVE))
+        self.assertIsNone(operacao.registro.ler_pendente())
+        self.assertEqual(operacao.contagem["erros"], 1)
+        # Com "Erro" a linha fica bloqueada até o operador conferir no portal.
+        self.pagina.set_content(PESSOAS)
+        self.emitir_com(self.criar_lote(self.parar), lambda *a, **k: None)
+        self.assertIsNone(self.celulas("E2")[0])
 
     def test_resposta_incerta_bloqueia_novo_envio_ate_conferencia(self):
         self.criar_tela_emissao(self.pagina)
@@ -124,6 +346,57 @@ class TesteLote(unittest.TestCase):
         try:
             self.assertIsNone(workbook.active["E2"].value)
             self.assertIsNone(workbook.active["F2"].value)
+        finally:
+            workbook.close()
+
+    def test_revisao_funciona_com_emissao_pendente_sem_escrever_no_excel(self):
+        operacao = self.criar_lote(self.parar)
+        _, dados = operacao.registro.ler_linha(2, lambda _: None)
+        operacao.registro.salvar_pendente(dados)
+        excel_original = self.excel.read_bytes()
+        with (
+            patch.object(lote.pessoas, "preencher_pessoas"),
+            patch.object(lote.pessoas, "avancar_pessoas", side_effect=lambda p: p.set_content(SERVICO)),
+            patch.object(lote.servico, "preencher_servico"),
+            patch.object(lote.servico, "avancar_servico", side_effect=lambda p: p.set_content(VALORES)),
+            patch.object(lote.valores, "preencher_valores"),
+            patch.object(lote.valores, "avancar_valores", side_effect=self.criar_tela_emissao),
+        ):
+            operacao.executar(teste=True, linha_unica=2)
+
+        self.assertEqual(self.eventos[-1]["etapa"], "Revisão")
+        self.assertIsNone(self.pagina.evaluate("window.envios"))
+        self.assertEqual(self.excel.read_bytes(), excel_original)
+        self.assertEqual(operacao.registro.ler_pendente(), dados)
+        self.assertFalse(operacao.registro.trava.exists())
+
+    def test_linha_unica_aguarda_confirmacao_e_nao_emite_outra_nota(self):
+        confirmacoes = []
+
+        def confirmar():
+            self.assertTrue(self.pagina.get_by_role("button", name="Emitir NFS-e").is_visible())
+            self.assertIsNone(self.pagina.evaluate("window.envios"))
+            confirmacoes.append(True)
+
+        operacao = self.criar_lote(confirmar)
+        with (
+            patch.object(lote.pessoas, "preencher_pessoas"),
+            patch.object(lote.pessoas, "avancar_pessoas", side_effect=lambda p: p.set_content(SERVICO)),
+            patch.object(lote.servico, "preencher_servico"),
+            patch.object(lote.servico, "avancar_servico", side_effect=lambda p: p.set_content(VALORES)),
+            patch.object(lote.valores, "preencher_valores"),
+            patch.object(lote.valores, "avancar_valores", side_effect=self.criar_tela_emissao),
+        ):
+            operacao.executar(linha_unica=2)
+
+        self.assertEqual(confirmacoes, [True])
+        self.assertEqual(self.pagina.evaluate("window.envios"), 1)
+        self.assertEqual(operacao.contagem, {"emitidas": 1, "ignoradas": 0, "erros": 0, "puladas": 0})
+        workbook = load_workbook(self.excel)
+        try:
+            self.assertEqual(workbook.active["E2"].value, CHAVE)
+            self.assertIsNone(workbook.active["E5"].value)
+            self.assertEqual(workbook.active["G13"].value, 4)
         finally:
             workbook.close()
 
@@ -234,6 +507,69 @@ class TesteLote(unittest.TestCase):
         lote.servico.preencher_servico(self.pagina, "Descrição de teste")
         self.conferir_lista_dependente(seletor, "100301")
 
+    def test_servico_sem_ibs_cbs_nao_mexe_no_indicador_desativado(self):
+        self.pagina.set_content(
+            """
+            <select id="LocalPrestacao_CodigoMunicipioPrestacao"><option>Lagoa Santa/MG</option></select>
+            <select id="ServicoPrestado_CodigoTributacaoNacional"><option>08.02.01 - Instrução</option></select>
+            <label><input type="radio" name="ServicoPrestado.HaExportacaoImunidadeNaoIncidencia">Não</label>
+            <select id="ServicoPrestado_CodigoNBS"><option>Selecione</option><option>122051300 - Educação</option></select>
+            <select id="ServicoPrestado_CodigoIndOp" disabled><option></option></select>
+            <div class="chosen-container chosen-disabled"><button class="chosen-single" disabled></button></div>
+            <textarea id="ServicoPrestado_Descricao"></textarea>
+            """
+        )
+        self.pagina.set_default_timeout(3000)
+        lote.servico.preencher_servico(self.pagina, "Descrição de teste", ibs_cbs=False)
+        self.assertEqual(self.pagina.locator("#ServicoPrestado_Descricao").input_value(), "Descrição de teste")
+        self.assertEqual(self.pagina.locator("#ServicoPrestado_CodigoIndOp").input_value(), "")
+
+    def test_municipio_tenta_de_novo_quando_portal_ignora_o_clique(self):
+        # Select2 simulado: lista carregada enquanto se digita e primeiro clique perdido.
+        self.pagina.set_content(r"""
+            <select id="LocalPrestacao_CodigoMunicipioPrestacao"><option value="">Selecione</option></select>
+            <span class="select2"><span role="combobox" aria-expanded="false"
+                onclick="abrir()">Selecione</span></span>
+            <div id="drop"></div>
+            <script>
+              window.cliques = 0;
+              function abrir() {
+                document.querySelector('[role=combobox]').setAttribute('aria-expanded', 'true');
+                document.querySelector('#drop').innerHTML = `<span class="select2-container--open">
+                  <input class="select2-search__field" oninput="buscar(this.value)">
+                  <ul id="res"></ul></span>`;
+              }
+              function buscar(v) {
+                const res = document.querySelector('#res');
+                res.innerHTML = '<li class="select2-results__option loading-results">Buscando...</li>';
+                setTimeout(() => {
+                  if (!'Lagoa Santa/MG'.startsWith(v)) { res.innerHTML = ''; return; }
+                  res.innerHTML = '<li class="select2-results__option" onclick="escolher()">Lagoa Santa/MG</li>';
+                }, 150);
+              }
+              function escolher() {
+                window.cliques++;
+                if (window.cliques === 1) return;  // portal ocupado: clique perdido
+                const s = document.querySelector('#LocalPrestacao_CodigoMunicipioPrestacao');
+                s.innerHTML = '<option value="1" selected>Lagoa Santa/MG</option>';
+                document.querySelector('#drop').innerHTML = '';
+                document.querySelector('[role=combobox]').setAttribute('aria-expanded', 'false');
+              }
+            </script>
+        """)
+        with (
+            patch.object(lote.servico, "PAUSA_LISTA_MS", 50),
+            patch.object(lote.servico, "DIGITACAO_BUSCA_MS", 5),
+            patch.object(lote.servico, "CONFIRMACAO_MS", 500),
+        ):
+            lote.servico.selecionar_resultado(
+                self.pagina, lote.servico.CAMPO_MUNICIPIO, "Lagoa Santa/MG",
+                lote.re.compile(r"^\s*Lagoa Santa\s*/\s*MG\s*$") if hasattr(lote, "re") else __import__("re").compile(r"^\s*Lagoa Santa\s*/\s*MG\s*$"),
+            )
+        self.assertEqual(self.pagina.evaluate("window.cliques"), 2)
+        self.assertEqual(self.pagina.locator("#LocalPrestacao_CodigoMunicipioPrestacao option:checked").inner_text(),
+                         "Lagoa Santa/MG")
+
     def test_valores_aguarda_classificacao_carregada_apos_cst(self):
         self.pagina.set_content(
             """
@@ -268,6 +604,84 @@ class TesteLote(unittest.TestCase):
         self.preparar_lista_dependente(seletor, "#ValorTributos_CodigoSituacaoTributaria", "000001")
         lote.valores.preencher_valores(self.pagina, Decimal("1.00"), Decimal("4.16"))
         self.conferir_lista_dependente(seletor, "000001")
+
+    def test_ibs_cbs_marcado_pela_competencia_do_simples_nacional(self):
+        self.assertFalse(lote.pessoas.exige_ibs_cbs("31/12/2026"))
+        self.assertTrue(lote.pessoas.exige_ibs_cbs("01/01/2027"))
+        for data, esperado in (("30/11/2026", "Não"), ("05/01/2027", "Sim")):
+            with self.subTest(data=data):
+                self.pagina.set_content(f"""
+                    <label><input type="radio" name="PreencherInfoIBSCBS" value="1">Sim</label>
+                    <label><input type="radio" name="PreencherInfoIBSCBS" value="0">Não</label>
+                    <input id="DataCompetencia" value="{data}">
+                """ + ("""
+                    <label><input type="radio" name="EhCompraGovernamental">Não</label>
+                    <label><input type="radio" name="DestinatarioEhOAdquirente">Sim</label>
+                """ if esperado == "Sim" else ""))  # com IBS/CBS Não o portal não cria esses campos
+                self.pagina.set_default_timeout(3000)
+                with (
+                    patch.object(lote.pessoas, "selecionar_regime_simples"),
+                    patch.object(lote.pessoas, "preencher_cep_emitente"),
+                    patch.object(lote.pessoas, "pesquisar_tomador"),
+                ):
+                    lote.pessoas.preencher_pessoas(self.pagina, data, "01234567890")
+                marcado = self.pagina.locator('input[name="PreencherInfoIBSCBS"]:checked')
+                self.assertEqual(marcado.evaluate("r => r.labels[0].textContent.trim()"), esperado)
+
+    def test_competencia_digitada_tecla_a_tecla_libera_emitente(self):
+        # Simula o portal: máscara dd/mm/aaaa e emitente liberado só após teclas reais e Tab.
+        self.pagina.set_content(r"""
+            <input id="DataCompetencia" value="27/11/2026">
+            <button id="btnMaisInfoEmitente" disabled>Exibir detalhes do emitente</button>
+            <script>
+              const campo = document.querySelector('#DataCompetencia');
+              window.teclas = 0;
+              campo.addEventListener('keydown', e => { if (/^\d$/.test(e.key)) window.teclas++; });
+              campo.addEventListener('input', () => {
+                const d = campo.value.replace(/\D/g, '').slice(0, 8);
+                campo.value = [d.slice(0, 2), d.slice(2, 4), d.slice(4)].filter(Boolean).join('/');
+              });
+              campo.addEventListener('keydown', e => {
+                if (e.key !== 'Tab') return;
+                document.querySelector('#btnMaisInfoEmitente').disabled =
+                  !(window.teclas >= 8 && /^\d{2}\/\d{2}\/\d{4}$/.test(campo.value));
+              });
+            </script>
+        """)
+        with patch.object(lote.pessoas, "DIGITACAO_DATA_MS", 0):
+            lote.pessoas.preencher_data_competencia(self.pagina, "02/11/2026")
+        self.assertEqual(self.pagina.locator("#DataCompetencia").input_value(), "02/11/2026")
+        self.assertGreaterEqual(self.pagina.evaluate("window.teclas"), 8)
+        self.assertTrue(self.pagina.locator("#btnMaisInfoEmitente").is_enabled())
+
+    def test_cep_geral_que_trava_a_busca_vira_mensagem_clara(self):
+        self.pagina.set_content("""
+            <div id="modalLoading">Por favor, aguarde...</div>
+            <input id="Tomador_EnderecoNacional_CEP">
+            <input id="Tomador_EnderecoNacional_Logradouro">
+            <input id="Tomador_EnderecoNacional_Numero">
+        """)
+        with patch.object(lote.pessoas, "ESPERA_CEP_MS", 300):
+            with self.assertRaisesRegex(lote.pessoas.CepNaoEncontrado, "CEP 33400-000 do tomador ficou travada"):
+                lote.pessoas.preencher_cep_tomador(self.pagina, "33400000")
+        self.assertEqual(self.pagina.locator("#Tomador_EnderecoNacional_Numero").input_value(), "")
+
+    def test_valores_sem_ibs_cbs_nao_procura_cst_nem_classificacao(self):
+        self.pagina.set_content(
+            """
+            <input id="Valores_ValorServico">
+            <label><input type="radio" name="ISSQN.HaSuspensao">Não</label>
+            <label><input type="radio" name="ISSQN.HaRetencao">Não</label>
+            <label><input type="radio" name="ISSQN.HaBeneficioMunicipal">Não</label>
+            <select id="TributacaoFederal_PISCofins_SituacaoTributaria"><option>00 - Nenhum</option></select>
+            <select id="TributacaoFederal_PISCofins_TipoRetencao"><option>0 - Sem retenção</option></select>
+            <label><input type="radio" name="ValorTributos.TipoValorTributos">Informar alíquota do Simples Nacional</label>
+            <input id="ValorTributos_AliquotaSN">
+            """
+        )
+        self.pagina.set_default_timeout(3000)
+        lote.valores.preencher_valores(self.pagina, Decimal("1.00"), Decimal("4.16"), ibs_cbs=False)
+        self.assertEqual(self.pagina.locator("#ValorTributos_AliquotaSN").input_value(), "4,16")
 
     @staticmethod
     def falhar_rede():

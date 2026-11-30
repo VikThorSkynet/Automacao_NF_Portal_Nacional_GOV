@@ -71,7 +71,7 @@ def testar_ate_emissao(
     etapa_pessoas = reload(pessoas)
     etapa_servico = reload(servico)
     etapa_valores = reload(valores)
-    data, documento = etapa_pessoas.ler_dados_pessoas(caminho_excel, linha, aceitar_cnpj=aceitar_cnpj)
+    data, documento, cep = etapa_pessoas.ler_dados_pessoas(caminho_excel, linha, aceitar_cnpj=aceitar_cnpj)
     descricao = etapa_servico.ler_descricao_servico(caminho_excel)
     valor, aliquota = etapa_valores.ler_dados_valores(caminho_excel, linha, aceitar_cnpj=aceitar_cnpj)
     print(f"Pessoas — linha {linha}.", flush=True)
@@ -80,12 +80,14 @@ def testar_ate_emissao(
         informar=lambda etapa: print(etapa, flush=True),
         retomar_apos_data=apos_data,
     )
+    if cep is not None:
+        etapa_pessoas.preencher_cep_tomador(pagina, cep)
     etapa_pessoas.avancar_pessoas(pagina)
-    print("Serviço — município, códigos e descrição de G2.", flush=True)
-    etapa_servico.preencher_servico(pagina, descricao)
+    print("Serviço — município, códigos e descrição da planilha.", flush=True)
+    etapa_servico.preencher_servico(pagina, descricao, ibs_cbs=etapa_pessoas.exige_ibs_cbs(data))
     etapa_servico.avancar_servico(pagina)
-    print("Valores — tributos e alíquota de G4.", flush=True)
-    etapa_valores.preencher_valores(pagina, valor, aliquota)
+    print("Valores — tributos e alíquota da planilha.", flush=True)
+    etapa_valores.preencher_valores(pagina, valor, aliquota, ibs_cbs=etapa_pessoas.exige_ibs_cbs(data))
     etapa_valores.avancar_valores(pagina)
     print(f"Teste concluído na tela Emitir NFS-e. Alíquota: {aliquota}%.", flush=True)
 
@@ -128,10 +130,10 @@ def main():
                     emissao_preparada = None
                     linha = int(comando.split(maxsplit=1)[1])
                     if linha not in intervalo:
-                        raise ValueError("A linha está fora do intervalo configurado em G10 e G13.")
+                        raise ValueError("A linha está fora do intervalo configurado na planilha.")
                     aceitar_cnpj = comando.startswith(("teste-cnpj ", "teste-cnpj-apos-data "))
                     if aceitar_cnpj and len(intervalo) != 1:
-                        raise ValueError("O teste com CNPJ requer uma única linha em G13.")
+                        raise ValueError("O teste com CNPJ requer uma única linha no intervalo.")
                     _, dados = registro.ler_linha(linha, lambda aba: None)
                     testar_ate_emissao(
                         pagina, caminho_excel, linha,
@@ -145,11 +147,11 @@ def main():
                     if emissao_tentada:
                         raise ValueError("Já houve uma tentativa. Confira o resultado no portal antes de repetir.")
                     if intervalo != range(linha, linha + 1) or ler_intervalo(caminho_excel) != intervalo:
-                        raise ValueError("A emissão deste teste exige G10 na linha escolhida e G13 igual a 1.")
+                        raise ValueError("A emissão deste teste exige que o intervalo contenha só a linha escolhida.")
                     if emissao_preparada is None or emissao_preparada[:2] != (pagina, linha):
                         raise ValueError("Prepare a linha nesta mesma aba antes de emitir.")
 
-                    def parar_para_conferencia():
+                    def parar_para_conferencia(prazo=None):
                         raise PararLote("Confira a pendência no portal ou abra a interface para retomar.")
 
                     operacao = Lote(
@@ -167,13 +169,15 @@ def main():
                     emissao_preparada = None
                     linha = int(comando.split(maxsplit=1)[1])
                     reload(pessoas)
-                    data, cpf = pessoas.ler_dados_pessoas(caminho_excel, linha)
+                    data, cpf, cep = pessoas.ler_dados_pessoas(caminho_excel, linha)
                     print(f"Linha {linha} do Excel. Competência: {data}.", flush=True)
                     pessoas.preencher_pessoas(
                         pagina, data, cpf,
                         informar=lambda etapa: print(etapa, flush=True),
                         retomar_apos_data=comando.startswith("apos-data "),
                     )
+                    if cep is not None:
+                        pessoas.preencher_cep_tomador(pagina, cep)
                     linha_em_teste = linha
                     print("Preenchimento concluído. Confira a tela antes de Avançar.", flush=True)
                 elif comando == "avancar":
@@ -200,7 +204,10 @@ def main():
                         raise ValueError(f"Use a linha {linha_em_teste}, já preenchida em Pessoas.")
                     etapa_valores = reload(valores)
                     valor, aliquota = etapa_valores.ler_dados_valores(caminho_excel, linha)
-                    etapa_valores.preencher_valores(pagina, valor, aliquota)
+                    data = reload(pessoas).ler_dados_pessoas(caminho_excel, linha)[0]
+                    etapa_valores.preencher_valores(
+                        pagina, valor, aliquota, ibs_cbs=pessoas.exige_ibs_cbs(data)
+                    )
                     print(f"Valores da linha {linha} preenchidos. Confira antes de Avançar.", flush=True)
                 elif not comando:
                     print(json.dumps(listar_campos(pagina), ensure_ascii=False, indent=2), flush=True)

@@ -5,6 +5,7 @@ from openpyxl import load_workbook
 from playwright.sync_api import Error, Page, expect
 
 from pessoas import marcar_opcao
+from planilha import colunas_planilha
 
 
 MUNICIPIO = "Lagoa Santa/MG"
@@ -16,16 +17,32 @@ CAMPO_MUNICIPIO = "#LocalPrestacao_CodigoMunicipioPrestacao"
 CAMPO_TRIBUTACAO = "#ServicoPrestado_CodigoTributacaoNacional"
 CAMPO_DESCRICAO = "#ServicoPrestado_Descricao"
 TEMPO_LISTA_MS = 15000
+# Ritmo mais lento: o portal recarrega as listas enquanto se digita (30/11/2026, município
+# não registrado na 1ª tentativa). Digitar devagar, esperar a lista assentar e tentar de novo.
+DIGITACAO_BUSCA_MS = 120
+PAUSA_LISTA_MS = 800
+CONFIRMACAO_MS = 6000
+TENTATIVAS_LISTA = 3
+
+
+def aguardar_portal(pagina: Page, pausa_ms: int = PAUSA_LISTA_MS) -> None:
+    """Espera o "Por favor, aguarde..." sumir e dá um tempo para a tela se acomodar."""
+    carregando = pagina.locator("#modalLoading")
+    if carregando.count():
+        expect(carregando).to_be_hidden(timeout=TEMPO_LISTA_MS)
+    pagina.wait_for_timeout(pausa_ms)
 
 
 def ler_descricao_servico(caminho_excel: Path) -> str:
     planilha = load_workbook(caminho_excel, read_only=True, data_only=True)
     try:
-        descricao = planilha.active["G2"].value
+        aba = planilha.active
+        coordenada = f"{colunas_planilha(aba).parametros}2"
+        descricao = aba[coordenada].value
     finally:
         planilha.close()
     if not isinstance(descricao, str) or not descricao.strip():
-        raise ValueError("G2 da aba ativa deve conter a descrição do serviço.")
+        raise ValueError(f"{coordenada} da aba ativa deve conter a descrição do serviço.")
     return descricao
 
 
@@ -38,17 +55,26 @@ def selecionar_resultado(
     if selecionado.count() == 1:
         return
 
-    try:
-        if nativo:
-            selecionar_opcao_nativa(pagina, seletor, texto)
-        else:
-            escolher_opcao(pagina, seletor, busca, texto)
-        expect(selecionado).to_have_count(1, timeout=TEMPO_LISTA_MS)
-    except (Error, AssertionError) as erro:
-        raise RuntimeError(
-            f"O portal não confirmou a opção {busca} em {seletor}. "
-            f"{str(erro).splitlines()[0]}"
-        ) from erro
+    ultimo_erro = None
+    for tentativa in range(TENTATIVAS_LISTA):
+        try:
+            aguardar_portal(pagina, PAUSA_LISTA_MS if tentativa else 300)
+            if selecionado.count() == 1:
+                return
+            if nativo:
+                selecionar_opcao_nativa(pagina, seletor, texto)
+            else:
+                escolher_opcao(pagina, seletor, busca, texto)
+            expect(selecionado).to_have_count(1, timeout=CONFIRMACAO_MS)
+            return
+        except (Error, AssertionError) as erro:
+            ultimo_erro = erro
+            # Fecha uma lista que tenha ficado aberta antes de tentar de novo.
+            pagina.keyboard.press("Escape")
+    raise RuntimeError(
+        f"O portal não confirmou a opção {busca} em {seletor} após {TENTATIVAS_LISTA} tentativas. "
+        f"{str(ultimo_erro).splitlines()[0]}"
+    ) from ultimo_erro
 
 
 def escolher_opcao(pagina: Page, seletor: str, busca: str, texto: re.Pattern[str]) -> None:
@@ -61,13 +87,20 @@ def escolher_opcao(pagina: Page, seletor: str, busca: str, texto: re.Pattern[str
         if menu.get_attribute("aria-expanded") != "true":
             menu.click(timeout=TEMPO_LISTA_MS)
         pesquisa = pagina.locator(".select2-container--open input.select2-search__field")
-        pesquisa.fill(busca, timeout=TEMPO_LISTA_MS)
+        pesquisa.fill("", timeout=TEMPO_LISTA_MS)
+        pesquisa.press_sequentially(busca, delay=DIGITACAO_BUSCA_MS, timeout=TEMPO_LISTA_MS)
+        expect(pagina.locator(".select2-container--open .loading-results")).to_have_count(
+            0, timeout=TEMPO_LISTA_MS
+        )
         resultado = pagina.locator(
             ".select2-container--open .select2-results__option"
             ":not([aria-disabled='true']):not(.loading-results)"
         ).filter(
             has_text=texto, visible=True,
         )
+        resultado.first.wait_for(state="visible", timeout=TEMPO_LISTA_MS)
+        # A lista pode ser redesenhada logo depois de aparecer; clicar só quando assentar.
+        pagina.wait_for_timeout(PAUSA_LISTA_MS)
         resultado.click(timeout=TEMPO_LISTA_MS)
     elif chosen.is_visible():
         expect(opcao).to_have_count(1, timeout=TEMPO_LISTA_MS)
@@ -100,7 +133,9 @@ def selecionar_opcao_nativa(pagina: Page, seletor: str, texto: re.Pattern[str]) 
         # O texto do menu pode ter uma apresentação diferente da opção.
 
 
-def preencher_servico(pagina: Page, descricao: str, informar=None) -> None:
+def preencher_servico(pagina: Page, descricao: str, informar=None, *, ibs_cbs: bool = True) -> None:
+    # A tela Serviço ainda carrega listas logo após o Avançar de Pessoas.
+    aguardar_portal(pagina, 1500)
     if informar:
         informar("Selecionando município de prestação.")
     selecionar_resultado(
@@ -116,14 +151,19 @@ def preencher_servico(pagina: Page, descricao: str, informar=None) -> None:
         pagina, "#ServicoPrestado_CodigoNBS", CODIGO_NBS,
         re.compile(rf"^\s*{CODIGO_NBS}\s*-"), nativo=True,
     )
+    # O indicador da operação pertence ao grupo de IBS/CBS. Com IBS/CBS = Não o portal mostra o campo
+    # desativado e sem asterisco (tela de 30/11/2026), então ele fica em branco.
+    if ibs_cbs:
+        if informar:
+            informar(f"Selecionando indicador da operação {CODIGO_INDICADOR}.")
+        selecionar_resultado(
+            pagina, "#ServicoPrestado_CodigoIndOp", CODIGO_INDICADOR,
+            re.compile(rf"^\s*{CODIGO_INDICADOR}\s*-"), nativo=True,
+        )
+    elif informar:
+        informar("Indicador da operação em branco (desativado com IBS/CBS = Não).")
     if informar:
-        informar(f"Selecionando indicador da operação {CODIGO_INDICADOR}.")
-    selecionar_resultado(
-        pagina, "#ServicoPrestado_CodigoIndOp", CODIGO_INDICADOR,
-        re.compile(rf"^\s*{CODIGO_INDICADOR}\s*-"), nativo=True,
-    )
-    if informar:
-        informar("Preenchendo a descrição de G2.")
+        informar("Preenchendo a descrição da planilha.")
     campo_descricao = pagina.locator(CAMPO_DESCRICAO)
     campo_descricao.fill(descricao)
     expect(campo_descricao).to_have_value(descricao.replace("\r\n", "\n").replace("\r", "\n"))

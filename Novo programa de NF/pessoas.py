@@ -6,28 +6,68 @@ from pathlib import Path
 from openpyxl import load_workbook
 from playwright.sync_api import Page, expect
 
-from planilha import validar_linha
+from planilha import colunas_planilha, ler_cep, validar_linha
 
 
 CEP_EMITENTE = "33230190"
+# Ato Conjunto RFB/CGIBS nº 4/2026: no Simples Nacional, IBS/CBS são obrigatórios
+# nos documentos fiscais a partir desta competência. Antes dela, informar é opcional.
+INICIO_IBS_CBS_SIMPLES = date(2027, 1, 1)
+DIGITACAO_DATA_MS = 120
+ESPERA_CEP_MS = 20000
+NUMERO_SEM_NUMERO = "S/N"
 REGIME_SIMPLES = re.compile(
     r"^\s*Regime de apuração dos tributos federais e municipa(?:l|is) pelo Simples Nacional\s*$",
     re.IGNORECASE,
 )
 
 
-def ler_dados_pessoas(caminho_excel: Path, linha: int, *, aceitar_cnpj: bool = False) -> tuple[str, str]:
+class CepNaoEncontrado(RuntimeError):
+    """A busca do CEP do tomador ficou em "Por favor, aguarde..."; a linha é pulada."""
+
+
+def ler_dados_pessoas(
+    caminho_excel: Path, linha: int, *, aceitar_cnpj: bool = False, com_endereco: bool | None = None
+) -> tuple[str, str, str | None]:
     planilha = load_workbook(caminho_excel, read_only=True, data_only=True)
     try:
-        aba = planilha.active
-        data = aba["G7"].value
-        documento, _ = validar_linha(aba, linha, aceitar_cnpj=aceitar_cnpj)
+        return dados_pessoas(planilha.active, linha, aceitar_cnpj=aceitar_cnpj, com_endereco=com_endereco)
     finally:
         planilha.close()
-    if not isinstance(data, date):
-        raise ValueError("G7 da aba ativa deve conter uma data do Excel.")
 
-    return data.strftime("%d/%m/%Y"), documento
+
+def informa_endereco(data: str) -> bool:
+    """Indica se a nota leva o endereço do tomador (CEP da coluna D).
+
+    O portal só exigiu o endereço por causa do indicador da operação, que existe com IBS/CBS = Sim.
+    Com IBS/CBS = Não, a NFS-e da linha 24 saiu sem endereço em 30/11/2026. Sem endereço,
+    os CEPs que a base do portal não tem deixam de travar a busca ("Por favor, aguarde...").
+    """
+    return exige_ibs_cbs(data)
+
+
+def dados_pessoas(
+    aba, linha: int, *, aceitar_cnpj: bool = False, com_endereco: bool | None = None
+) -> tuple[str, str, str | None]:
+    """Devolve (competência, documento, CEP). O CEP é None quando a nota vai sem endereço.
+
+    com_endereco=None decide pela competência (informa_endereco); True força ler o CEP (Testar até o CEP).
+    """
+    competencia = f"{colunas_planilha(aba).parametros}7"
+    data = aba[competencia].value
+    documento, _ = validar_linha(aba, linha, aceitar_cnpj=aceitar_cnpj)
+    if not isinstance(data, date):
+        raise ValueError(f"{competencia} da aba ativa deve conter uma data do Excel.")
+    texto_data = data.strftime("%d/%m/%Y")
+    if com_endereco is None:
+        com_endereco = informa_endereco(texto_data)
+    cep = ler_cep(aba, linha) if com_endereco else None
+    return texto_data, documento, cep
+
+
+def exige_ibs_cbs(data: str) -> bool:
+    """Indica se a competência (dd/mm/aaaa) deve ter IBS/CBS informados."""
+    return datetime.strptime(data, "%d/%m/%Y").date() >= INICIO_IBS_CBS_SIMPLES
 
 
 def preencher_data_competencia(pagina: Page, data: str) -> None:
@@ -35,17 +75,24 @@ def preencher_data_competencia(pagina: Page, data: str) -> None:
     try:
         if campo.get_attribute("type") == "date":
             iso = datetime.strptime(data, "%d/%m/%Y").date().isoformat()
+            if campo.input_value() == iso:
+                return
             campo.fill(iso)
             campo.blur()
             expect(campo).to_have_value(iso)
             return
 
-        campo.fill("")
-        campo.press_sequentially(data.replace("/", ""))
-        campo.blur()
-        if campo.input_value() != data:
-            campo.fill(data)
-            campo.blur()
+        if campo.input_value() == data:
+            return
+        # O portal só libera o emitente com digitação real: colar (fill) não dispara os eventos de tecla.
+        campo.click()
+        for tentativa in (data.replace("/", ""), data):
+            campo.press("Control+A")
+            campo.press("Backspace")
+            campo.press_sequentially(tentativa, delay=DIGITACAO_DATA_MS)
+            if campo.input_value() == data:
+                break
+        campo.press("Tab")
         expect(campo).to_have_value(data)
     except AssertionError as erro:
         raise RuntimeError(f"O portal não manteve a data de competência {data}.") from erro
@@ -96,7 +143,7 @@ def preencher_cep_emitente(pagina: Page) -> None:
     if not campo_cep.is_visible():
         detalhes = pagina.locator("#btnMaisInfoEmitente")
         try:
-            expect(detalhes).to_be_enabled(timeout=5000)
+            expect(detalhes).to_be_enabled(timeout=10000)
         except AssertionError as erro:
             raise RuntimeError(
                 "Exibir detalhes do emitente está desabilitado. "
@@ -126,6 +173,43 @@ def pesquisar_tomador(pagina: Page, documento: str) -> None:
     expect(pagina.locator("#Tomador_Nome")).to_have_value(re.compile(r"\S"), timeout=10000)
 
 
+def preencher_cep_tomador(pagina: Page, cep: str) -> None:
+    campo = pagina.locator("#Tomador_EnderecoNacional_CEP")
+    if not campo.is_visible():
+        pagina.locator("#pnlTomadorInformarEnderecoCheck label:visible").click()
+    expect(campo).to_be_editable()
+    campo.fill(cep)
+    campo.blur()
+    if re.sub(r"\D", "", campo.input_value()) != cep:
+        campo.fill("")
+        campo.press_sequentially(cep)
+        campo.blur()
+    if re.sub(r"\D", "", campo.input_value()) != cep:
+        raise RuntimeError("O portal não manteve o CEP do tomador informado na coluna D.")
+
+    # A busca do CEP mostra "Por favor, aguarde..."; com CEP geral de cidade (ex.: 33400-000) ela não termina.
+    carregando = pagina.locator("#modalLoading")
+    try:
+        expect(carregando).to_be_hidden(timeout=ESPERA_CEP_MS)
+    except AssertionError as erro:
+        raise CepNaoEncontrado(
+            f"A busca do CEP {cep[:5]}-{cep[5:]} do tomador ficou travada no portal."
+        ) from erro
+    try:
+        expect(pagina.locator("#Tomador_EnderecoNacional_Logradouro")).to_have_value(re.compile(r"\S"))
+    except AssertionError as erro:
+        raise RuntimeError(f"O portal não trouxe a rua do CEP {cep}. Confira o CEP na coluna D.") from erro
+
+    numero = pagina.locator("#Tomador_EnderecoNacional_Numero")
+    if not numero.input_value().strip():
+        # A planilha não tem o número; decisão do usuário em 30/11/2026: usar S/N.
+        numero.click()
+        numero.press_sequentially(NUMERO_SEM_NUMERO, delay=80)
+        numero.press("Tab")
+    if not numero.input_value().strip():
+        raise RuntimeError("O portal não manteve o número do endereço do tomador.")
+
+
 def preencher_pessoas(
     pagina: Page,
     data: str,
@@ -140,15 +224,21 @@ def preencher_pessoas(
             raise RuntimeError("Preencha a competência no portal antes de retomar.")
         if informar:
             informar(f"Competência preservada no portal: {data_na_tela}")
-    passos = (
-        ("IBS/CBS: Sim", marcar_opcao, (pagina, "PreencherInfoIBSCBS", "Sim")),
+    ibs_cbs = exige_ibs_cbs(data)
+    opcao_ibs_cbs = "Sim" if ibs_cbs else "Não"
+    passos = [
+        (f"IBS/CBS: {opcao_ibs_cbs}", marcar_opcao, (pagina, "PreencherInfoIBSCBS", opcao_ibs_cbs)),
         ("Data de competência", preencher_data_competencia, (pagina, data)),
         ("Regime do Simples Nacional", selecionar_regime_simples, (pagina,)),
         ("Detalhes e CEP do emitente", preencher_cep_emitente, (pagina,)),
-        ("Compras Governamentais: Não", marcar_opcao, (pagina, "EhCompraGovernamental", "Não")),
-        ("Pesquisa do CPF/CNPJ do tomador", pesquisar_tomador, (pagina, documento)),
-        ("Destinatário do Serviço: Sim", marcar_opcao, (pagina, "DestinatarioEhOAdquirente", "Sim")),
-    )
+    ]
+    # Compras Governamentais e Destinatário pertencem ao grupo de IBS/CBS:
+    # com IBS/CBS = Não o portal não cria esses campos (log de 27/11/2026, timeout em EhCompraGovernamental).
+    if ibs_cbs:
+        passos.append(("Compras Governamentais: Não", marcar_opcao, (pagina, "EhCompraGovernamental", "Não")))
+    passos.append(("Pesquisa do CPF/CNPJ do tomador", pesquisar_tomador, (pagina, documento)))
+    if ibs_cbs:
+        passos.append(("Destinatário do Serviço: Sim", marcar_opcao, (pagina, "DestinatarioEhOAdquirente", "Sim")))
     for descricao, acao, argumentos in passos[2:] if retomar_apos_data else passos:
         if informar:
             informar(descricao)
@@ -159,7 +249,7 @@ def preencher_pessoas(
             campo_data.get_attribute("type") == "date"
         ) else data
         if campo_data.input_value() != esperado:
-            raise RuntimeError(f"O portal alterou a competência de G7 ({data}). Confira antes de avançar.")
+            raise RuntimeError(f"O portal alterou a competência da planilha ({data}). Confira antes de avançar.")
 
 
 def avancar_pessoas(pagina: Page) -> None:
