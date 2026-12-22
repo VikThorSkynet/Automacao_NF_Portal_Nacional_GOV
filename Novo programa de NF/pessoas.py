@@ -15,6 +15,7 @@ CEP_EMITENTE = "33230190"
 INICIO_IBS_CBS_SIMPLES = date(2027, 1, 1)
 DIGITACAO_DATA_MS = 120
 ESPERA_CEP_MS = 20000
+ESPERA_LIBERACAO_MS = 10000
 NUMERO_SEM_NUMERO = "S/N"
 REGIME_SIMPLES = re.compile(
     r"^\s*Regime de apuração dos tributos federais e municipa(?:l|is) pelo Simples Nacional\s*$",
@@ -96,6 +97,62 @@ def preencher_data_competencia(pagina: Page, data: str) -> None:
         expect(campo).to_have_value(data)
     except AssertionError as erro:
         raise RuntimeError(f"O portal não manteve a data de competência {data}.") from erro
+
+
+def grupo_exibido(pagina: Page, grupo: str) -> bool:
+    # O portal pode esconder o input nativo e exibir apenas seu rótulo.
+    return pagina.locator(f'input[type="radio"][name="{grupo}"]').evaluate_all(
+        """radios => radios.some(r => [r, ...r.labels].some(el =>
+            el.getClientRects().length && getComputedStyle(el).visibility === 'visible'))"""
+    )
+
+
+def grupo_liberado(pagina: Page, grupo: str) -> bool:
+    """Exibido e habilitado: o portal mantém na tela, desativadas, perguntas que não se aplicam."""
+    return grupo_exibido(pagina, grupo) and pagina.locator(
+        f'input[type="radio"][name="{grupo}"]:enabled'
+    ).count() > 0
+
+
+def responder_ibs_cbs(pagina: Page, data: str, informar: Callable[[str], None] | None = None) -> None:
+    """Responde à pergunta de IBS/CBS e espera o portal liberar o emitente.
+
+    Desde 12/2026 a pergunta só aparece depois da data de competência; antes vinha primeiro.
+    """
+    # Formulário atual: libera primeiro a escolha do emitente (Prestador/Fornecedor), que abre o resto.
+    liberado = pagina.locator(
+        '#btnMaisInfoEmitente:enabled, input[type="radio"][name="TipoEmitente"]:enabled'
+    )
+    for _ in range(ESPERA_LIBERACAO_MS // 250):
+        if grupo_liberado(pagina, "PreencherInfoIBSCBS"):
+            opcao = "Sim" if exige_ibs_cbs(data) else "Não"
+            if informar:
+                informar(f"IBS/CBS: {opcao}")
+            marcar_opcao(pagina, "PreencherInfoIBSCBS", opcao)
+            break
+        if liberado.count():
+            break
+        pagina.wait_for_timeout(250)
+    try:
+        expect(liberado.first).to_be_attached(timeout=ESPERA_LIBERACAO_MS)
+    except AssertionError as erro:
+        raise RuntimeError(
+            "O portal não liberou o emitente após a competência e a pergunta de IBS/CBS."
+        ) from erro
+
+
+def selecionar_prestador(pagina: Page) -> None:
+    rotulo = pagina.locator("label:visible").filter(
+        has_text=re.compile(r"^\s*Prestador\s*/\s*Fornecedor\s*$", re.I)
+    )
+    if not rotulo.count():
+        return
+    if not rotulo.evaluate("label => label.control?.type === 'radio'"):
+        raise RuntimeError("Confira a opção Prestador/Fornecedor no portal.")
+    if not rotulo.evaluate("label => label.control.checked"):
+        rotulo.click()
+    if not rotulo.evaluate("label => label.control.checked"):
+        raise RuntimeError("O portal não confirmou Prestador/Fornecedor.")
 
 
 def marcar_opcao(pagina: Page, grupo: str, texto: str) -> None:
@@ -224,25 +281,28 @@ def preencher_pessoas(
             raise RuntimeError("Preencha a competência no portal antes de retomar.")
         if informar:
             informar(f"Competência preservada no portal: {data_na_tela}")
-    ibs_cbs = exige_ibs_cbs(data)
-    opcao_ibs_cbs = "Sim" if ibs_cbs else "Não"
-    passos = [
-        (f"IBS/CBS: {opcao_ibs_cbs}", marcar_opcao, (pagina, "PreencherInfoIBSCBS", opcao_ibs_cbs)),
-        ("Data de competência", preencher_data_competencia, (pagina, data)),
-        ("Regime do Simples Nacional", selecionar_regime_simples, (pagina,)),
-        ("Detalhes e CEP do emitente", preencher_cep_emitente, (pagina,)),
-    ]
-    # Compras Governamentais e Destinatário pertencem ao grupo de IBS/CBS:
-    # com IBS/CBS = Não o portal não cria esses campos (log de 27/11/2026, timeout em EhCompraGovernamental).
-    if ibs_cbs:
-        passos.append(("Compras Governamentais: Não", marcar_opcao, (pagina, "EhCompraGovernamental", "Não")))
-    passos.append(("Pesquisa do CPF/CNPJ do tomador", pesquisar_tomador, (pagina, documento)))
-    if ibs_cbs:
-        passos.append(("Destinatário do Serviço: Sim", marcar_opcao, (pagina, "DestinatarioEhOAdquirente", "Sim")))
-    for descricao, acao, argumentos in passos[2:] if retomar_apos_data else passos:
+    def executar(descricao, acao, *argumentos):
         if informar:
             informar(descricao)
-        acao(*argumentos)
+        acao(pagina, *argumentos)
+
+    if not retomar_apos_data:
+        pagina.locator("input#DataCompetencia").wait_for(state="attached")
+        if grupo_liberado(pagina, "PreencherInfoIBSCBS"):
+            # Formulário antigo: a data só é aceita depois da resposta.
+            opcao = "Sim" if exige_ibs_cbs(data) else "Não"
+            executar(f"IBS/CBS: {opcao}", marcar_opcao, "PreencherInfoIBSCBS", opcao)
+        executar("Data de competência", preencher_data_competencia, data)
+        responder_ibs_cbs(pagina, data, informar)
+    executar("Emitente: Prestador/Fornecedor", selecionar_prestador)
+    executar("Regime do Simples Nacional", selecionar_regime_simples)
+    executar("Detalhes e CEP do emitente", preencher_cep_emitente)
+    # Com IBS/CBS = Não o portal pode esconder estas perguntas ou deixá-las desativadas.
+    if grupo_liberado(pagina, "EhCompraGovernamental"):
+        executar("Compras Governamentais: Não", marcar_opcao, "EhCompraGovernamental", "Não")
+    executar("Pesquisa do CPF/CNPJ do tomador", pesquisar_tomador, documento)
+    if grupo_liberado(pagina, "DestinatarioEhOAdquirente"):
+        executar("Destinatário do Serviço: Sim", marcar_opcao, "DestinatarioEhOAdquirente", "Sim")
     if not retomar_apos_data:
         campo_data = pagina.locator("input#DataCompetencia:visible")
         esperado = datetime.strptime(data, "%d/%m/%Y").date().isoformat() if (

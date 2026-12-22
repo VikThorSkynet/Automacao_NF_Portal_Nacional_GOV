@@ -136,6 +136,7 @@ class TesteLote(unittest.TestCase):
         workbook.close()
         self.pagina.set_content("""
             <input id="DataCompetencia" value="10/11/2026" oninput="window.dataAlterada = true">
+            <button id="btnMaisInfoEmitente">Exibir detalhes do emitente</button>
             <input id="Tomador_Inscricao">
             <button id="btn_Tomador_Inscricao_pesquisar"
                 onclick="document.querySelector('#Tomador_Nome').value = 'Tomador teste'">
@@ -614,6 +615,7 @@ class TesteLote(unittest.TestCase):
                     <label><input type="radio" name="PreencherInfoIBSCBS" value="1">Sim</label>
                     <label><input type="radio" name="PreencherInfoIBSCBS" value="0">Não</label>
                     <input id="DataCompetencia" value="{data}">
+                    <button id="btnMaisInfoEmitente">Exibir detalhes do emitente</button>
                 """ + ("""
                     <label><input type="radio" name="EhCompraGovernamental">Não</label>
                     <label><input type="radio" name="DestinatarioEhOAdquirente">Sim</label>
@@ -627,6 +629,93 @@ class TesteLote(unittest.TestCase):
                     lote.pessoas.preencher_pessoas(self.pagina, data, "01234567890")
                 marcado = self.pagina.locator('input[name="PreencherInfoIBSCBS"]:checked')
                 self.assertEqual(marcado.evaluate("r => r.labels[0].textContent.trim()"), esperado)
+
+    def formulario_dezembro(self, pergunta_ibs=True):
+        """Portal em 22/12/2026: data, depois IBS/CBS, depois emitente, e só então o resto."""
+        self.pagina.set_default_timeout(800)
+        self.pagina.set_content("""
+            <input id="DataCompetencia" type="date" onchange="aposData()">
+            <div id="ibs" hidden>
+                <label><input type="radio" name="PreencherInfoIBSCBS" value="1" onchange="aposIbs()">Sim</label>
+                <label><input type="radio" name="PreencherInfoIBSCBS" value="0" onchange="aposIbs()">Não</label>
+            </div>
+            <fieldset id="emitente" disabled>
+                <label><input type="radio" name="TipoEmitente" onchange="aposEmitente()">Prestador/Fornecedor</label>
+                <label><input type="radio" name="TipoEmitente">Tomador/Adquirente</label>
+            </fieldset>
+            <button id="btnMaisInfoEmitente" disabled>Exibir detalhes do emitente</button>
+            <fieldset id="grupoIbs" disabled>
+                <label><input type="radio" name="EhCompraGovernamental">Não</label>
+                <label><input type="radio" name="DestinatarioEhOAdquirente">Sim</label>
+            </fieldset>
+            <fieldset id="resto" disabled>
+                <label><input type="radio" name="Tomador.LocalDomicilio">Brasil</label>
+                <input id="Tomador_Inscricao">
+                <button id="btn_Tomador_Inscricao_pesquisar"
+                    onclick="document.querySelector('#Tomador_Nome').value='Teste'">Pesquisar</button>
+                <input id="Tomador_Nome">
+            </fieldset>
+        """)
+        self.pagina.evaluate("""pergunta => {
+            const q = s => document.querySelector(s);
+            window.aposData = () => setTimeout(() => {
+                if (pergunta) q('#ibs').hidden = false; else q('#emitente').disabled = false;
+            }, 400);
+            window.aposIbs = () => setTimeout(() => {
+                q('#emitente').disabled = false;
+                window.comIbs = q('[name=PreencherInfoIBSCBS]').checked;
+            }, 400);
+            window.aposEmitente = () => {
+                q('#btnMaisInfoEmitente').disabled = false; q('#resto').disabled = false;
+                q('#grupoIbs').disabled = !window.comIbs;
+            };
+        }""", pergunta_ibs)
+
+    def preencher_formulario_dezembro(self, data):
+        with (
+            patch.object(lote.pessoas, "selecionar_regime_simples"),
+            patch.object(lote.pessoas, "preencher_cep_emitente"),
+        ):
+            lote.pessoas.preencher_pessoas(self.pagina, data, "01234567890")
+
+    def test_pergunta_ibs_que_so_aparece_depois_da_data(self):
+        for data, valor, grupo_ibs in (("21/12/2026", "0", 0), ("04/01/2027", "1", 2)):
+            with self.subTest(data=data):
+                self.formulario_dezembro()
+                self.preencher_formulario_dezembro(data)
+                self.assertEqual(
+                    self.pagina.locator('[name="PreencherInfoIBSCBS"]:checked').get_attribute("value"), valor)
+                self.assertEqual(self.pagina.locator('[name="TipoEmitente"]:checked').count(), 1)
+                # Com Não, Compras Governamentais e Destinatário ficam visíveis, mas desativados.
+                self.assertEqual(self.pagina.locator("#grupoIbs input:checked").count(), grupo_ibs)
+                self.assertEqual(self.pagina.locator("#Tomador_Nome").input_value(), "Teste")
+                # Repetir a etapa na mesma tela não pode travar nem mudar as respostas.
+                self.preencher_formulario_dezembro(data)
+                self.assertEqual(
+                    self.pagina.locator('[name="PreencherInfoIBSCBS"]:checked').get_attribute("value"), valor)
+
+    def test_chave_com_letras_e_capturada_e_gravada(self):
+        chave = "3137601" + "2" * 38 + "ABCD3"
+        self.pagina.set_content(f'<dl class="dl-horizontal"><dt>Chave de Acesso:</dt><dd>{chave}</dd></dl>')
+        self.assertEqual(lote.capturar_chave(self.pagina), chave)
+        registro = lote.Registro(self.excel)
+        _, dados = registro.ler_linha(2, lambda aba: None)
+        registro.salvar_pendente({**dados, "chave": chave})
+        registro.reconciliar(registro.ler_pendente())
+        workbook = load_workbook(self.excel)
+        try:
+            self.assertEqual(workbook.active["E2"].value, chave)
+        finally:
+            workbook.close()
+        self.assertIsNone(registro.ler_pendente())
+        for invalida in (chave[:-1], chave.lower(), "A" * 50):
+            self.assertIsNone(lote.CHAVE_NFSE.fullmatch(invalida))
+
+    def test_pessoas_segue_quando_portal_nao_pergunta_ibs(self):
+        self.formulario_dezembro(pergunta_ibs=False)
+        self.preencher_formulario_dezembro("21/12/2026")
+        self.assertEqual(self.pagina.locator('[name="TipoEmitente"]:checked').count(), 1)
+        self.assertEqual(self.pagina.locator("#Tomador_Nome").input_value(), "Teste")
 
     def test_competencia_digitada_tecla_a_tecla_libera_emitente(self):
         # Simula o portal: máscara dd/mm/aaaa e emitente liberado só após teclas reais e Tab.

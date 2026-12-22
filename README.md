@@ -74,8 +74,15 @@ então o programa digita `S/N` quando o portal deixa o campo vazio.
 
 | Competência | Preencher IBS/CBS | Pessoas | Valores |
 |---|---|---|---|
-| até 31/12/2026 | Não | pula Compras Governamentais e Destinatário, que só existem com Sim | pula CST 000 e classificação 000001 |
+| até 31/12/2026 | Não | pula Compras Governamentais e Destinatário, que ficam desativados | pula CST 000 e classificação 000001 |
 | a partir de 01/01/2027 | Sim | Compras Governamentais Não; Destinatário Sim | CST 000 e classificação 000001 |
+
+**Ordem da tela Pessoas (portal 1.8.0.0, 12/2026).** A data de competência vem primeiro. Depois dela
+aparece a pergunta de IBS/CBS; a resposta libera **Prestador/Fornecedor**, que libera o resto da tela.
+O programa espera cada liberação e ainda aceita a ordem antiga (pergunta antes da data).
+Em Valores, a pergunta sobre ajuste da base de cálculo é opcional e fica em branco.
+O caminho com IBS/CBS Sim nesta versão só foi testado em tela simulada: confira no portal antes
+do primeiro lote com competência em 2027.
 
 **Data de competência.** O portal só libera o emitente quando a data é digitada.
 O programa clica no campo, apaga, digita a data tecla a tecla e sai com Tab.
@@ -124,7 +131,9 @@ No Windows, o executável usa o Google Chrome instalado. Para recompilar, instal
 o PyInstaller no ambiente virtual junto com as dependências do projeto e execute
 `./compilar.ps1`. Por padrão, o executável fica em **Programa NFS-e**.
 
-A chave de acesso confirmada é gravada como texto na coluna de chave.
+A chave de acesso confirmada é gravada como texto na coluna de chave. Ela tem 50 caracteres e,
+desde 12/2026, pode ter letras maiúsculas. O programa lê a chave na tela de resultado; baixar o XML
+passou a exigir uma validação humana, então essa alternativa depende do operador.
 Uma rejeição definitiva do documento do tomador é gravada na coluna de erro como
 `Erro dd/mm hh:mm: O portal rejeitou o documento do tomador...`.
 Feche a planilha no Excel durante a gravação.
