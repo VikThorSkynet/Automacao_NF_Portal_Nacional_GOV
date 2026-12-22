@@ -19,7 +19,9 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from planilha import colunas_planilha
 
 
-CHAVE_NFSE = re.compile(r"[0-9]{50}")
+# 50 posições. Desde 12/2026 o portal gera chaves com letras maiúsculas.
+# As 9 primeiras (município, ambiente e tipo de inscrição) continuam numéricas.
+CHAVE_NFSE = re.compile(r"[0-9]{9}[0-9A-Z]{41}")
 # Anotação de linha pulada na coluna de erro: não bloqueia a linha, que volta no próximo lote.
 ANOTACAO_PULADA = "Pulada"
 
@@ -267,7 +269,7 @@ class Registro:
         Ao gravar a chave, apaga uma anotação antiga de linha pulada na coluna de erro.
         """
         if chave is not None and not CHAVE_NFSE.fullmatch(chave):
-            raise ValueError("A chave de acesso deve ter 50 dígitos.")
+            raise ValueError("A chave de acesso deve ter 50 caracteres (números e letras maiúsculas).")
         original = assinatura_arquivo(self.excel)
         celula_chave, celula_erro, _ = self.conferir_linha(dados)
         if chave is not None:
