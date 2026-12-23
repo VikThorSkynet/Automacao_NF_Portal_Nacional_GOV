@@ -675,6 +675,7 @@ class TesteLote(unittest.TestCase):
         with (
             patch.object(lote.pessoas, "selecionar_regime_simples"),
             patch.object(lote.pessoas, "preencher_cep_emitente"),
+            patch.object(lote.pessoas, "DIGITACAO_MASCARA_MS", 0),
         ):
             lote.pessoas.preencher_pessoas(self.pagina, data, "01234567890")
 
@@ -742,6 +743,59 @@ class TesteLote(unittest.TestCase):
         self.assertEqual(self.pagina.locator("#DataCompetencia").input_value(), "02/11/2026")
         self.assertGreaterEqual(self.pagina.evaluate("window.teclas"), 8)
         self.assertTrue(self.pagina.locator("#btnMaisInfoEmitente").is_enabled())
+
+    # Imita o portal: a máscara entra um instante depois da tecla, e a saída do campo
+    # recusa (e apaga) o CEP que ainda não está no formato 99.999-999.
+    EMITENTE_COM_MASCARA = """
+        <button id="btnMaisInfoEmitente">Detalhes</button>
+        <input id="Prestador_EnderecoNacional_CEP">
+        <script>
+            window.recusas = 0; window.recusarSempre = false; window.recusarPrimeira = false;
+            const cep = document.querySelector('#Prestador_EnderecoNacional_CEP');
+            cep.addEventListener('keyup', () => setTimeout(() => {
+                const d = cep.value.replace(/\\D/g, '').slice(0, 8);
+                cep.value = d.replace(/^(\\d{2})(\\d)/, '$1.$2').replace(/^(\\d{2}\\.\\d{3})(\\d)/, '$1-$2');
+            }, 0));
+            cep.addEventListener('blur', () => {
+                const primeira = window.recusarPrimeira && !window.recusas;
+                if (cep.value.length === 10 && !window.recusarSempre && !primeira) return;
+                window.recusas += 1; cep.value = '';
+                document.body.insertAdjacentHTML('beforeend',
+                    `<div class="jconfirm jconfirm-open" style="position:fixed;inset:0;background:#fff">
+                     <div class="jconfirm-content">O CEP informado não é válido.</div>
+                     <div class="jconfirm-buttons"><button onclick="this.closest('.jconfirm').remove()">Fechar</button></div></div>`);
+            });
+        </script>"""
+
+    def test_cep_do_emitente_digitado_respeita_a_mascara_do_portal(self):
+        self.pagina.set_content(self.EMITENTE_COM_MASCARA)
+        lote.pessoas.preencher_cep_emitente(self.pagina)
+        self.assertEqual(self.pagina.locator("#Prestador_EnderecoNacional_CEP").input_value(), "33.230-190")
+        self.assertEqual(self.pagina.evaluate("window.recusas"), 0)
+
+    def test_cep_do_emitente_recusado_uma_vez_fecha_o_aviso_e_digita_de_novo(self):
+        self.pagina.set_content(self.EMITENTE_COM_MASCARA)
+        self.pagina.evaluate("window.recusarPrimeira = true")
+        lote.pessoas.preencher_cep_emitente(self.pagina)
+        self.assertEqual(self.pagina.locator("#Prestador_EnderecoNacional_CEP").input_value(), "33.230-190")
+        self.assertEqual(self.pagina.evaluate("window.recusas"), 1)
+        self.assertEqual(self.pagina.locator(".jconfirm").count(), 0)
+
+    def test_retomar_com_o_aviso_de_cep_aberto_fecha_e_continua(self):
+        self.pagina.set_content(self.EMITENTE_COM_MASCARA)
+        self.pagina.locator("#Prestador_EnderecoNacional_CEP").focus()
+        self.pagina.locator("#Prestador_EnderecoNacional_CEP").blur()
+        self.assertEqual(self.pagina.locator(".jconfirm").count(), 1)
+        self.pagina.set_default_timeout(3000)
+        lote.pessoas.preencher_cep_emitente(self.pagina)
+        self.assertEqual(self.pagina.locator("#Prestador_EnderecoNacional_CEP").input_value(), "33.230-190")
+
+    def test_cep_do_emitente_recusado_sempre_para_com_mensagem_clara(self):
+        self.pagina.set_content(self.EMITENTE_COM_MASCARA)
+        self.pagina.evaluate("window.recusarSempre = true")
+        with self.assertRaisesRegex(RuntimeError, "3 tentativas.*não é válido"):
+            lote.pessoas.preencher_cep_emitente(self.pagina)
+        self.assertEqual(self.pagina.evaluate("window.recusas"), 3)
 
     def test_cep_geral_que_trava_a_busca_vira_mensagem_clara(self):
         self.pagina.set_content("""

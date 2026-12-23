@@ -88,6 +88,10 @@ do primeiro lote com competência em 2027.
 O programa clica no campo, apaga, digita a data tecla a tecla e sai com Tab.
 Ele nunca cola o valor.
 
+**CEP do emitente e CPF/CNPJ.** Também são digitados tecla a tecla. A máscara do portal entra um instante
+depois de cada tecla; colando o valor, o portal às vezes responde "O CEP informado não é válido" e apaga o campo.
+Se o CEP do emitente for recusado, o programa fecha o aviso e tenta até 3 vezes antes de pausar.
+
 **Demais campos.** Pessoas: regime de apuração federal e municipal pelo Simples Nacional
 e CEP do emitente 33230-190. Serviço: Lagoa Santa/MG, 08.02.01, NBS 122051300,
 indicador 100301 e descrição de H2. Com IBS/CBS Não, o portal desativa o

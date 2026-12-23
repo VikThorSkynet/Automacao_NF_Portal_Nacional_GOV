@@ -4,7 +4,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from openpyxl import load_workbook
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Locator, Page, expect
 
 from planilha import colunas_planilha, ler_cep, validar_linha
 
@@ -14,6 +14,9 @@ CEP_EMITENTE = "33230190"
 # nos documentos fiscais a partir desta competência. Antes dela, informar é opcional.
 INICIO_IBS_CBS_SIMPLES = date(2027, 1, 1)
 DIGITACAO_DATA_MS = 120
+DIGITACAO_MASCARA_MS = 80
+ESPERA_MASCARA_MS = 300
+TENTATIVAS_CEP_EMITENTE = 3
 ESPERA_CEP_MS = 20000
 ESPERA_LIBERACAO_MS = 10000
 NUMERO_SEM_NUMERO = "S/N"
@@ -194,8 +197,36 @@ def selecionar_regime_simples(pagina: Page) -> None:
         raise RuntimeError("O portal não confirmou o regime federal e municipal do Simples Nacional.") from erro
 
 
+def digitar_com_mascara(pagina: Page, campo: Locator, digitos: str) -> bool:
+    """Digita tecla a tecla, sai do campo e diz se o portal manteve o valor.
+
+    A máscara do portal entra um instante depois de cada tecla. Colar (fill) e sair logo em seguida
+    deixa a validação ver o número sem formato: ela recusa e apaga o campo, às vezes sim, às vezes não.
+    """
+    campo.click()
+    # Ctrl+A e Backspace não servem aqui: a máscara desfaz a seleção e sobra número antigo no campo.
+    campo.fill("")
+    campo.press_sequentially(digitos, delay=DIGITACAO_MASCARA_MS)
+    pagina.wait_for_timeout(ESPERA_MASCARA_MS)
+    campo.blur()
+    pagina.wait_for_timeout(ESPERA_MASCARA_MS)
+    return re.sub(r"\D", "", campo.input_value()) == digitos
+
+
+def fechar_aviso_de_cep(pagina: Page) -> str:
+    """Fecha o aviso do portal sobre o CEP e devolve o texto. Outros avisos ficam na tela para o operador."""
+    aviso = pagina.locator(".jconfirm.jconfirm-open").filter(has_text=re.compile(r"\bCEP\b")).filter(visible=True)
+    if not aviso.count():
+        return ""
+    texto = " ".join(aviso.last.locator(".jconfirm-content").inner_text().split())
+    aviso.last.locator(".jconfirm-buttons button").first.click()
+    expect(aviso).to_have_count(0)
+    return texto
+
+
 def preencher_cep_emitente(pagina: Page) -> None:
     """Abre os detalhes do emitente e preenche o CEP na etapa Pessoas."""
+    fechar_aviso_de_cep(pagina)  # sobra de uma tentativa anterior cobre a tela ao retomar
     campo_cep = pagina.locator("#Prestador_EnderecoNacional_CEP")
     if not campo_cep.is_visible():
         detalhes = pagina.locator("#btnMaisInfoEmitente")
@@ -208,23 +239,22 @@ def preencher_cep_emitente(pagina: Page) -> None:
             ) from erro
         detalhes.click()
 
-    campo_cep.fill(CEP_EMITENTE)
-    campo_cep.blur()
-    cep_digitado = campo_cep.input_value()
-    if "".join(filter(str.isdigit, cep_digitado)) != CEP_EMITENTE:
-        raise RuntimeError("O portal não manteve o CEP 33230-190 após o preenchimento.")
+    aviso = ""
+    for _ in range(TENTATIVAS_CEP_EMITENTE):
+        manteve = digitar_com_mascara(pagina, campo_cep, CEP_EMITENTE)
+        recusa = fechar_aviso_de_cep(pagina)
+        if manteve and not recusa:
+            return
+        aviso = recusa or aviso
+    raise RuntimeError(
+        f"O portal não manteve o CEP 33230-190 após {TENTATIVAS_CEP_EMITENTE} tentativas. {aviso}".strip()
+    )
 
 
 def pesquisar_tomador(pagina: Page, documento: str) -> None:
     marcar_opcao(pagina, "Tomador.LocalDomicilio", "Brasil")
     campo = pagina.locator("#Tomador_Inscricao")
-    campo.fill(documento)
-    campo.blur()
-    if re.sub(r"\D", "", campo.input_value()) != documento:
-        campo.fill("")
-        campo.press_sequentially(documento)
-        campo.blur()
-    if re.sub(r"\D", "", campo.input_value()) != documento:
+    if not digitar_com_mascara(pagina, campo, documento) and not digitar_com_mascara(pagina, campo, documento):
         raise RuntimeError("O portal não manteve o documento completo do tomador.")
     pagina.locator("#btn_Tomador_Inscricao_pesquisar").click()
     expect(pagina.locator("#Tomador_Nome")).to_have_value(re.compile(r"\S"), timeout=10000)
